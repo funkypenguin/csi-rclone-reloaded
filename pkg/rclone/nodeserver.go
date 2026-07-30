@@ -247,12 +247,21 @@ func Mount(remote string, remotePath string, targetPath string, configData strin
 	mountArgs := []string{}
 
 	defaultFlags := map[string]string{}
-	defaultFlags["cache-info-age"] = "72h"
-	defaultFlags["cache-chunk-clean-interval"] = "15m"
-	defaultFlags["dir-cache-time"] = "5s"
+	// dir-cache-time was 5s (rclone default is 5m); 5s means near-constant
+	// directory re-listing, which hammers the backend and is exactly the load
+	// that provokes VFS/daemon stalls. Back to a sane 5m.
+	defaultFlags["dir-cache-time"] = "5m"
+	// Bound backend IO/connect so a stalled request ERRORS OUT instead of pinning
+	// a FUSE request in uninterruptible D-state forever (which is what turns one
+	// slow backend into a dead mount that wedges the whole node). Previously there
+	// was no timeout bound at all.
+	defaultFlags["timeout"] = "30s"
+	defaultFlags["contimeout"] = "15s"
 	defaultFlags["vfs-cache-mode"] = "writes"
 	defaultFlags["allow-non-empty"] = "true"
 	defaultFlags["allow-other"] = "true"
+	// NOTE: removed cache-info-age / cache-chunk-clean-interval — legacy `cache`
+	// backend flags, deprecated/no-op under the modern VFS layer.
 
 	remoteWithPath := fmt.Sprintf(":%s:%s", remote, remotePath)
 
