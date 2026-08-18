@@ -553,5 +553,23 @@ func Mount(remote string, remotePath string, targetPath string, configData strin
 			err, mountCmd, remoteWithPath, targetPath, string(out))
 	}
 
-	return nil
+	// `rclone mount --daemon` forks and returns before the FUSE mount actually
+	// lands. Wait for it: without this, the next caller's not-a-mountpoint check
+	// races the daemon and forks a SECOND daemon onto the same path
+	// (allow-non-empty makes the stacking "work"), yielding duplicate daemons
+	// sharing one VFS cache — observed live on ci (3 daemons on one staging
+	// path). A daemon that dies before mounting (bad config/creds) never
+	// produces the mount, so this also converts silent early-fork failures
+	// into a retryable error.
+	waitDeadline := time.Now().Add(30 * time.Second)
+	for {
+		notMnt, err := mount.New("").IsLikelyNotMountPoint(targetPath)
+		if err == nil && !notMnt {
+			return nil
+		}
+		if time.Now().After(waitDeadline) {
+			return fmt.Errorf("rclone daemon started but no mount appeared at %s within 30s", targetPath)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
