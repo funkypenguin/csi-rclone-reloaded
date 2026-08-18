@@ -519,7 +519,12 @@ func Mount(remote string, remotePath string, targetPath string, configData strin
 	defaultFlags["timeout"] = "30s"
 	defaultFlags["contimeout"] = "15s"
 	defaultFlags["vfs-cache-mode"] = "writes"
-	defaultFlags["allow-non-empty"] = "true"
+	// allow-non-empty deliberately NOT defaulted: it is what let duplicate
+	// daemons stack silently on one mountpoint (both live-caught staged-mount
+	// bugs). The driver lazily detaches dead mounts before remounting, so
+	// nothing needs it — without it, rclone itself refuses to mount over an
+	// existing mount, turning any residual race into a clean error. (Secrets
+	// can still override during the transition.)
 	defaultFlags["allow-other"] = "true"
 	// Persistent, host-visible cache home (hostPath on the DaemonSet). Staged
 	// mounts are single-writer per (remote, node), which is what makes a
@@ -527,6 +532,11 @@ func Mount(remote string, remotePath string, targetPath string, configData strin
 	// the maintenance sweeper handles orphan cleanup and disk-pressure trim.
 	// Per-volume secrets can still override.
 	defaultFlags["cache-dir"] = cacheRoot()
+	// Per-node cache governor: every daemon stops caching when partition free
+	// space drops below this, bounding the SUM of per-remote caches — the
+	// coordination no per-volume vfs-cache-max-size can provide. The sweeper's
+	// trim and the partition alert are backstops behind this.
+	defaultFlags["vfs-cache-min-free-space"] = "25G"
 	// NOTE: removed cache-info-age / cache-chunk-clean-interval — legacy `cache`
 	// backend flags, deprecated/no-op under the modern VFS layer.
 
