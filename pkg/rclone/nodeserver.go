@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -104,6 +105,8 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	klog.Infof("NodePublishVolume: called with args %+v", *req)
 
 	defer lockVolume(req.GetVolumeId())()
+	stagingOpsMu.RLock()
+	defer stagingOpsMu.RUnlock()
 
 	targetPath := req.GetTargetPath()
 
@@ -137,9 +140,11 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 		case probeErr == errProbeTimeout:
 			// Hung (alive-but-stuck) mount: don't stack another mount on top
 			// and don't block kubelet — the dead-fuse-reaper owns hung mounts.
+			atomic.AddInt64(&metricHungProbesTotal, 1)
 			return nil, status.Errorf(codes.Internal, "mount at %s is hung", targetPath)
 		case isDeadMountErr(probeErr):
 			klog.Warningf("target %s failed probe with %v, detaching for republish", targetPath, probeErr)
+			atomic.AddInt64(&metricRemountsTotal, 1)
 			if err := unmountLazy(targetPath); err != nil {
 				return nil, status.Error(codes.Internal, err.Error())
 			}
@@ -294,6 +299,8 @@ func (ns *nodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 	klog.Infof("NodeUnstageVolume: called with args %+v", *req)
 
 	defer lockVolume(req.GetVolumeId())()
+	stagingOpsMu.RLock()
+	defer stagingOpsMu.RUnlock()
 
 	stagingPath := req.GetStagingTargetPath()
 	if len(stagingPath) == 0 {
@@ -332,6 +339,8 @@ func (ns *nodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 	klog.Infof("NodeStageVolume: called with args %+v", *req)
 
 	defer lockVolume(req.GetVolumeId())()
+	stagingOpsMu.RLock()
+	defer stagingOpsMu.RUnlock()
 
 	stagingPath := req.GetStagingTargetPath()
 	if len(stagingPath) == 0 {
@@ -396,10 +405,12 @@ func ensureStagedMount(stagingPath string, volumeContext map[string]string) erro
 		case probeErr == errProbeTimeout:
 			// Hung mount: leave it to the dead-fuse-reaper; error out so
 			// kubelet retries instead of binding a wedged mountpoint.
+			atomic.AddInt64(&metricHungProbesTotal, 1)
 			return status.Errorf(codes.Internal, "staged mount at %s is hung", stagingPath)
 		case isDeadMountErr(probeErr):
 			// Daemon is definitively gone (ENOTCONN) — detach and remount.
 			klog.Warningf("staged mount %s is dead (%v), detaching for remount", stagingPath, probeErr)
+			atomic.AddInt64(&metricRemountsTotal, 1)
 			if err := unmountLazy(stagingPath); err != nil {
 				return status.Error(codes.Internal, err.Error())
 			}
@@ -429,6 +440,7 @@ func mountRclone(mountPath string, volumeContext map[string]string) error {
 
 	e = Mount(remote, remotePath, mountPath, configData, flags)
 	if e != nil {
+		atomic.AddInt64(&metricMountFailuresTotal, 1)
 		if os.IsPermission(e) {
 			return status.Error(codes.PermissionDenied, e.Error())
 		}
@@ -437,6 +449,7 @@ func mountRclone(mountPath string, volumeContext map[string]string) error {
 		}
 		return status.Error(codes.Internal, e.Error())
 	}
+	atomic.AddInt64(&metricMountsTotal, 1)
 	return nil
 }
 
@@ -508,6 +521,12 @@ func Mount(remote string, remotePath string, targetPath string, configData strin
 	defaultFlags["vfs-cache-mode"] = "writes"
 	defaultFlags["allow-non-empty"] = "true"
 	defaultFlags["allow-other"] = "true"
+	// Persistent, host-visible cache home (hostPath on the DaemonSet). Staged
+	// mounts are single-writer per (remote, node), which is what makes a
+	// stable shared cache dir safe. rclone namespaces per-remote beneath it;
+	// the maintenance sweeper handles orphan cleanup and disk-pressure trim.
+	// Per-volume secrets can still override.
+	defaultFlags["cache-dir"] = cacheRoot()
 	// NOTE: removed cache-info-age / cache-chunk-clean-interval — legacy `cache`
 	// backend flags, deprecated/no-op under the modern VFS layer.
 

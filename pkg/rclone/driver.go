@@ -41,6 +41,11 @@ func NewNodeServer(d *driver) *nodeServer {
 }
 
 func (d *driver) Run() {
+	// Maintenance sweeper (idle staged mounts, cache janitor) and /metrics.
+	// Both no-op harmlessly on the controller (no mounts, no cache).
+	go StartMaintenance()
+	go ServeMetrics()
+
 	s := csicommon.NewNonBlockingGRPCServer()
 	s.Start(d.endpoint,
 		csicommon.NewDefaultIdentityServer(d.csiDriver),
