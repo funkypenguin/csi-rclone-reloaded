@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
@@ -56,6 +57,31 @@ func lockVolume(volumeId string) func() {
 	return mu.Unlock
 }
 
+// isDeadMountErr reports whether err means the FUSE daemon behind a mountpoint
+// is GONE (ENOTCONN — "transport endpoint is not connected" — or ESTALE).
+// Deliberately narrower than mount.IsCorruptedMnt, whose errno set includes
+// EIO: a live daemon whose *backend* is erroring returns EIO from readdir, and
+// treating that as dead detaches and re-forks a daemon on every publish —
+// observed live on ci (4 stacked daemons on one staging path, each publish
+// "remounting" an alive-but-EIO mount).
+func isDeadMountErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var underlying error
+	switch typed := err.(type) {
+	case *os.PathError:
+		underlying = typed.Err
+	case *os.LinkError:
+		underlying = typed.Err
+	case *os.SyscallError:
+		underlying = typed.Err
+	default:
+		underlying = err
+	}
+	return underlying == syscall.ENOTCONN || underlying == syscall.ESTALE
+}
+
 // probeMount checks whether the mount at path is serving requests, with a
 // deadline. On timeout the probe goroutine is abandoned (it may stay blocked
 // on a hung FUSE request), but the RPC returns — reaping a truly hung mount
@@ -88,10 +114,10 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 				return nil, status.Error(codes.Internal, err.Error())
 			}
 			notMnt = true
-		} else if mount.IsCorruptedMnt(err) {
+		} else if isDeadMountErr(err) {
 			// Existing mount at targetPath whose backing daemon is gone
 			// (ENOTCONN) — detach it and fall through to a fresh publish.
-			klog.Warningf("target %s is a corrupted mount, detaching for republish", targetPath)
+			klog.Warningf("target %s is a dead mount, detaching for republish", targetPath)
 			if err := unmountLazy(targetPath); err != nil {
 				return nil, status.Error(codes.Internal, err.Error())
 			}
@@ -112,7 +138,7 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 			// Hung (alive-but-stuck) mount: don't stack another mount on top
 			// and don't block kubelet — the dead-fuse-reaper owns hung mounts.
 			return nil, status.Errorf(codes.Internal, "mount at %s is hung", targetPath)
-		case mount.IsCorruptedMnt(probeErr):
+		case isDeadMountErr(probeErr):
 			klog.Warningf("target %s failed probe with %v, detaching for republish", targetPath, probeErr)
 			if err := unmountLazy(targetPath); err != nil {
 				return nil, status.Error(codes.Internal, err.Error())
@@ -348,10 +374,10 @@ func ensureStagedMount(stagingPath string, volumeContext map[string]string) erro
 				return status.Error(codes.Internal, err.Error())
 			}
 			notMnt = true
-		} else if mount.IsCorruptedMnt(err) {
+		} else if isDeadMountErr(err) {
 			// Mountpoint exists but its daemon is gone (ENOTCONN/ESTALE) —
 			// detach so we can remount below.
-			klog.Warningf("staged mount %s is corrupted, detaching for remount", stagingPath)
+			klog.Warningf("staged mount %s is dead, detaching for remount", stagingPath)
 			if err := unmountLazy(stagingPath); err != nil {
 				return status.Error(codes.Internal, err.Error())
 			}
@@ -371,7 +397,7 @@ func ensureStagedMount(stagingPath string, volumeContext map[string]string) erro
 			// Hung mount: leave it to the dead-fuse-reaper; error out so
 			// kubelet retries instead of binding a wedged mountpoint.
 			return status.Errorf(codes.Internal, "staged mount at %s is hung", stagingPath)
-		case mount.IsCorruptedMnt(probeErr):
+		case isDeadMountErr(probeErr):
 			// Daemon is definitively gone (ENOTCONN) — detach and remount.
 			klog.Warningf("staged mount %s is dead (%v), detaching for remount", stagingPath, probeErr)
 			if err := unmountLazy(stagingPath); err != nil {
