@@ -1,11 +1,14 @@
 package rclone
 
 import (
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,8 +35,49 @@ type mountPoint struct {
 	MountPath string
 }
 
+// probeTimeout bounds mount health probes (matches the dead-fuse-reaper's
+// stat timeout). A hung FUSE daemon blocks readers in uninterruptible sleep
+// forever; probes must never do that to a gRPC handler.
+const probeTimeout = 3 * time.Second
+
+var errProbeTimeout = errors.New("mount probe timed out")
+
+// volumeLocks serializes stage/publish/unpublish/unstage per volume. Kubelet
+// already serializes same-volume operations, but its CSI RPC timeout can
+// abandon a still-running handler and retry — without this lock the retry
+// could overlap the abandoned handler's umount/mount sequence and fork a
+// second daemon for the same volume.
+var volumeLocks sync.Map // volumeId -> *sync.Mutex
+
+func lockVolume(volumeId string) func() {
+	m, _ := volumeLocks.LoadOrStore(volumeId, &sync.Mutex{})
+	mu := m.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// probeMount checks whether the mount at path is serving requests, with a
+// deadline. On timeout the probe goroutine is abandoned (it may stay blocked
+// on a hung FUSE request), but the RPC returns — reaping a truly hung mount
+// is the dead-fuse-reaper's job, not the driver's.
+func probeMount(path string, timeout time.Duration) error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := ioutil.ReadDir(path)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(timeout):
+		return errProbeTimeout
+	}
+}
+
 func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
 	klog.Infof("NodePublishVolume: called with args %+v", *req)
+
+	defer lockVolume(req.GetVolumeId())()
 
 	targetPath := req.GetTargetPath()
 
@@ -44,28 +88,42 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 				return nil, status.Error(codes.Internal, err.Error())
 			}
 			notMnt = true
+		} else if mount.IsCorruptedMnt(err) {
+			// Existing mount at targetPath whose backing daemon is gone
+			// (ENOTCONN) — detach it and fall through to a fresh publish.
+			klog.Warningf("target %s is a corrupted mount, detaching for republish", targetPath)
+			if err := unmountLazy(targetPath); err != nil {
+				return nil, status.Error(codes.Internal, err.Error())
+			}
+			notMnt = true
 		} else {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
 	}
 
 	if !notMnt {
-		// testing original mount point, make sure the mount link is valid
-		if _, err := ioutil.ReadDir(targetPath); err == nil {
+		// Something is mounted at targetPath — probe it before deciding.
+		probeErr := probeMount(targetPath, probeTimeout)
+		switch {
+		case probeErr == nil:
 			klog.Infof("already mounted to target %s", targetPath)
 			return &csi.NodePublishVolumeResponse{}, nil
-		}
-		// todo: mount link is invalid, now unmount and remount later (built-in functionality)
-		klog.Warningf("ReadDir %s failed with %v, unmount this directory", targetPath, err)
-
-		ns.mounter = &mount.SafeFormatAndMount{
-			Interface: mount.New(""),
-			Exec:      mount.NewOsExec(),
-		}
-
-		if err := ns.mounter.Unmount(targetPath); err != nil {
-			klog.Errorf("Unmount directory %s failed with %v", targetPath, err)
-			return nil, err
+		case probeErr == errProbeTimeout:
+			// Hung (alive-but-stuck) mount: don't stack another mount on top
+			// and don't block kubelet — the dead-fuse-reaper owns hung mounts.
+			return nil, status.Errorf(codes.Internal, "mount at %s is hung", targetPath)
+		case mount.IsCorruptedMnt(probeErr):
+			klog.Warningf("target %s failed probe with %v, detaching for republish", targetPath, probeErr)
+			if err := unmountLazy(targetPath); err != nil {
+				return nil, status.Error(codes.Internal, err.Error())
+			}
+		default:
+			// Mounted, and the daemon answered — with an error (e.g. a backend
+			// outage surfacing as EIO through the 30s/15s timeout flags). The
+			// mount itself is alive; republishing wouldn't help and tearing it
+			// down would strand a daemon that existing binds still pin.
+			klog.Warningf("target %s probe returned %v; treating live mount as published", targetPath, probeErr)
+			return &csi.NodePublishVolumeResponse{}, nil
 		}
 	}
 
@@ -174,6 +232,8 @@ func (ns *nodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 
 	klog.Infof("NodeUnPublishVolume: called with args %+v", *req)
 
+	defer lockVolume(req.GetVolumeId())()
+
 	targetPath := req.GetTargetPath()
 	if len(targetPath) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "NodeUnpublishVolume Target Path must be provided")
@@ -206,6 +266,8 @@ func (ns *nodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 
 func (ns *nodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
 	klog.Infof("NodeUnstageVolume: called with args %+v", *req)
+
+	defer lockVolume(req.GetVolumeId())()
 
 	stagingPath := req.GetStagingTargetPath()
 	if len(stagingPath) == 0 {
@@ -242,6 +304,8 @@ func (ns *nodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 
 func (ns *nodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
 	klog.Infof("NodeStageVolume: called with args %+v", *req)
+
+	defer lockVolume(req.GetVolumeId())()
 
 	stagingPath := req.GetStagingTargetPath()
 	if len(stagingPath) == 0 {
@@ -298,14 +362,29 @@ func ensureStagedMount(stagingPath string, volumeContext map[string]string) erro
 	}
 
 	if !notMnt {
-		// Something is mounted — probe it the same way NodePublishVolume always
-		// probed pod mounts. Healthy: nothing to do.
-		if _, err := ioutil.ReadDir(stagingPath); err == nil {
+		// Something is mounted — probe it before deciding what to do.
+		probeErr := probeMount(stagingPath, probeTimeout)
+		switch {
+		case probeErr == nil:
 			return nil
-		}
-		klog.Warningf("staged mount %s failed ReadDir, detaching for remount", stagingPath)
-		if err := unmountLazy(stagingPath); err != nil {
-			return status.Error(codes.Internal, err.Error())
+		case probeErr == errProbeTimeout:
+			// Hung mount: leave it to the dead-fuse-reaper; error out so
+			// kubelet retries instead of binding a wedged mountpoint.
+			return status.Errorf(codes.Internal, "staged mount at %s is hung", stagingPath)
+		case mount.IsCorruptedMnt(probeErr):
+			// Daemon is definitively gone (ENOTCONN) — detach and remount.
+			klog.Warningf("staged mount %s is dead (%v), detaching for remount", stagingPath, probeErr)
+			if err := unmountLazy(stagingPath); err != nil {
+				return status.Error(codes.Internal, err.Error())
+			}
+		default:
+			// The daemon answered with an error (backend outage, auth...). It
+			// is ALIVE: remounting would fork a second daemon against the same
+			// VFS cache while existing binds pin the old one — rclone documents
+			// concurrent cache-dir sharing as unsupported. Leave it in place;
+			// it recovers when the backend does.
+			klog.Warningf("staged mount %s probe returned %v; leaving live mount in place", stagingPath, probeErr)
+			return nil
 		}
 	}
 
