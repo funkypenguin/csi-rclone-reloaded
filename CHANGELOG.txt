@@ -1,5 +1,14 @@
 # CHANGELOG
 
+1.5.0 (elfhosted):
+- Implement CSI staged mounts (STAGE_UNSTAGE_VOLUME): one rclone daemon per
+  (volume, node) at kubelet's staging path, bind-mounted into each consuming
+  pod — instead of one daemon per pod. Dead staged mounts are detached and
+  remounted on the next stage/publish (self-healing on pod restart).
+  Volumes published by a pre-staging plugin keep working: publish without a
+  staging path falls back to the old direct mount, and unstage of a
+  never-staged volume is a no-op.
+
 1.4.0 (dvcrn):
 - Merge support for specifying config in secrets: https://github.com/wunderio/csi-rclone/pull/7
 - Remove namespace of storageclass

@@ -69,26 +69,38 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 		}
 	}
 
-	mountOptions := req.GetVolumeCapability().GetMount().GetMountFlags()
+	stagingPath := req.GetStagingTargetPath()
+
+	// Legacy path: no staging directory means this volume is being handled by a
+	// kubelet that set it up before STAGE_UNSTAGE_VOLUME was advertised. Mount
+	// rclone directly at the pod path, exactly as the pre-staging plugin did.
+	if len(stagingPath) == 0 {
+		e := mountRclone(targetPath, req.GetVolumeContext())
+		if e != nil {
+			return nil, e
+		}
+		return &csi.NodePublishVolumeResponse{}, nil
+	}
+
+	// Staged path: the rclone daemon runs once per (volume, node) at stagingPath
+	// (see NodeStageVolume); each pod just gets a bind mount of it. Re-verify the
+	// staged mount first — if its daemon died since staging, remount it now so a
+	// pod restart self-heals instead of binding a dead mountpoint.
+	if e := ensureStagedMount(stagingPath, req.GetVolumeContext()); e != nil {
+		return nil, e
+	}
+
+	mountOptions := []string{"bind"}
 	if req.GetReadonly() {
 		mountOptions = append(mountOptions, "ro")
 	}
 
-	remote, remotePath, configData, flags, e := extractFlags(req.GetVolumeContext())
-	if e != nil {
-		klog.Warningf("storage parameter error: %s", e)
-		return nil, e
+	if err := os.MkdirAll(targetPath, 0750); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	e = Mount(remote, remotePath, targetPath, configData, flags)
-	if e != nil {
-		if os.IsPermission(e) {
-			return nil, status.Error(codes.PermissionDenied, e.Error())
-		}
-		if strings.Contains(e.Error(), "invalid argument") {
-			return nil, status.Error(codes.InvalidArgument, e.Error())
-		}
-		return nil, status.Error(codes.Internal, e.Error())
+	if err := mount.New("").Mount(stagingPath, targetPath, "", mountOptions); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 
 	return &csi.NodePublishVolumeResponse{}, nil
@@ -194,12 +206,143 @@ func (ns *nodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 
 func (ns *nodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
 	klog.Infof("NodeUnstageVolume: called with args %+v", *req)
+
+	stagingPath := req.GetStagingTargetPath()
+	if len(stagingPath) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "NodeUnstageVolume Staging Target Path must be provided")
+	}
+
+	notMnt, err := mount.New("").IsLikelyNotMountPoint(stagingPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			// Never staged on this node (volume predates the staging plugin, or
+			// a retry after a successful unstage) — nothing to do.
+			return &csi.NodeUnstageVolumeResponse{}, nil
+		}
+		if !mount.IsCorruptedMnt(err) {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		// Corrupted mountpoint (daemon gone) — still needs detaching.
+		notMnt = false
+	}
+
+	if !notMnt {
+		// Lazy unmount: kubelet guarantees every pod's bind mount was unpublished
+		// before unstage, so this just detaches the FUSE mount and lets the rclone
+		// daemon exit. MNT_DETACH never blocks, even if the daemon is already dead
+		// (a plain umount(2) would hang there and wedge kubelet's volume workers).
+		if err := unmountLazy(stagingPath); err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		klog.Infof("Volume %s unstaged from %s", req.GetVolumeId(), stagingPath)
+	}
+
 	return &csi.NodeUnstageVolumeResponse{}, nil
 }
 
 func (ns *nodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
 	klog.Infof("NodeStageVolume: called with args %+v", *req)
+
+	stagingPath := req.GetStagingTargetPath()
+	if len(stagingPath) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "NodeStageVolume Staging Target Path must be provided")
+	}
+
+	if err := ensureStagedMount(stagingPath, req.GetVolumeContext()); err != nil {
+		return nil, err
+	}
+
 	return &csi.NodeStageVolumeResponse{}, nil
+}
+
+// NodeGetCapabilities advertises STAGE_UNSTAGE_VOLUME so kubelet stages each
+// volume once per node (one rclone daemon) and bind-mounts it into every pod,
+// instead of forking a daemon per pod. Overrides csicommon's empty default.
+func (ns *nodeServer) NodeGetCapabilities(ctx context.Context, req *csi.NodeGetCapabilitiesRequest) (*csi.NodeGetCapabilitiesResponse, error) {
+	return &csi.NodeGetCapabilitiesResponse{
+		Capabilities: []*csi.NodeServiceCapability{
+			{
+				Type: &csi.NodeServiceCapability_Rpc{
+					Rpc: &csi.NodeServiceCapability_RPC{
+						Type: csi.NodeServiceCapability_RPC_STAGE_UNSTAGE_VOLUME,
+					},
+				},
+			},
+		},
+	}, nil
+}
+
+// ensureStagedMount guarantees a live rclone mount at stagingPath, (re)mounting
+// if it is absent or its daemon has died. Idempotent by design: kubelet retries
+// NodeStageVolume on any hiccup, and NodePublishVolume calls this again as a
+// health check before bind-mounting into a pod.
+func ensureStagedMount(stagingPath string, volumeContext map[string]string) error {
+	notMnt, err := mount.New("").IsLikelyNotMountPoint(stagingPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if err := os.MkdirAll(stagingPath, 0750); err != nil {
+				return status.Error(codes.Internal, err.Error())
+			}
+			notMnt = true
+		} else if mount.IsCorruptedMnt(err) {
+			// Mountpoint exists but its daemon is gone (ENOTCONN/ESTALE) —
+			// detach so we can remount below.
+			klog.Warningf("staged mount %s is corrupted, detaching for remount", stagingPath)
+			if err := unmountLazy(stagingPath); err != nil {
+				return status.Error(codes.Internal, err.Error())
+			}
+			notMnt = true
+		} else {
+			return status.Error(codes.Internal, err.Error())
+		}
+	}
+
+	if !notMnt {
+		// Something is mounted — probe it the same way NodePublishVolume always
+		// probed pod mounts. Healthy: nothing to do.
+		if _, err := ioutil.ReadDir(stagingPath); err == nil {
+			return nil
+		}
+		klog.Warningf("staged mount %s failed ReadDir, detaching for remount", stagingPath)
+		if err := unmountLazy(stagingPath); err != nil {
+			return status.Error(codes.Internal, err.Error())
+		}
+	}
+
+	return mountRclone(stagingPath, volumeContext)
+}
+
+// mountRclone resolves flags/secrets from the volume context and starts an
+// rclone mount daemon at mountPath, mapping errors to gRPC codes. Shared by
+// the staged path and the legacy (pre-staging) direct-publish path.
+func mountRclone(mountPath string, volumeContext map[string]string) error {
+	remote, remotePath, configData, flags, e := extractFlags(volumeContext)
+	if e != nil {
+		klog.Warningf("storage parameter error: %s", e)
+		return e
+	}
+
+	e = Mount(remote, remotePath, mountPath, configData, flags)
+	if e != nil {
+		if os.IsPermission(e) {
+			return status.Error(codes.PermissionDenied, e.Error())
+		}
+		if strings.Contains(e.Error(), "invalid argument") {
+			return status.Error(codes.InvalidArgument, e.Error())
+		}
+		return status.Error(codes.Internal, e.Error())
+	}
+	return nil
+}
+
+// unmountLazy detaches a mountpoint with MNT_DETACH (umount -l), which never
+// blocks — unlike umount(2), which hangs forever on a dead FUSE mount.
+func unmountLazy(path string) error {
+	out, err := exec.Command("umount", "-l", path).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("umount -l %s failed: %v output: %q", path, err, string(out))
+	}
+	return nil
 }
 
 func validateFlags(flags map[string]string) error {
@@ -225,7 +368,7 @@ func getSecret(secretName string) (*v1.Secret, error) {
 
 	namespace, _, err := kubeconfig.Namespace()
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "can't get current namespace, error %s", secretName, err)
+		return nil, status.Errorf(codes.Internal, "can't get current namespace for secret %s, error: %v", secretName, err)
 	}
 
 	klog.Infof("Loading csi-rclone connection defaults from secret %s/%s", namespace, secretName)
